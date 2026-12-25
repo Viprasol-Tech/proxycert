@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Unit and end-to-end tests
+        run: python -m unittest discover -s tests -v
+      - name: Real fix and undo on this runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          python proxycert.py doctor
+          python proxycert.py fix
+          test -s "$HOME/.proxycert/ca-bundle.pem"
+          test "$(git config --global --get http.sslCAInfo)" = "$(python -c 'import proxycert; print(proxycert.bundle_path())')"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            reg query 'HKCU\Environment' //v NODE_EXTRA_CA_CERTS
+          else
+            grep -q 'NODE_EXTRA_CA_CERTS' "$HOME/.bashrc"
+          fi
+          python proxycert.py undo
+          test ! -e "$HOME/.proxycert"
+          test -z "$(git config --global --get http.sslCAInfo || true)"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            ! reg query 'HKCU\Environment' //v NODE_EXTRA_CA_CERTS
+          else
+            ! grep -q 'proxycert' "$HOME/.bashrc"
+          fi
+      - name: Install as a package
+        run: |
+          python -m pip install .
+          proxycert --version
