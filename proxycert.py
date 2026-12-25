@@ -57,6 +57,7 @@ LINUX_BUNDLES = [
     "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
     "/etc/ssl/cert.pem",  # macOS, BSD
 ]
+MOZILLA_DIR = "/usr/share/ca-certificates/mozilla"  # Debian/Ubuntu: public roots only
 GIT_FOR_WINDOWS_BUNDLES = [
     r"C:\Program Files\Git\mingw64\etc\ssl\certs\ca-bundle.crt",
     r"C:\Program Files\Git\mingw64\ssl\certs\ca-bundle.crt",
@@ -171,6 +172,10 @@ def public_roots() -> list[bytes]:
             ders = _read(where)
             if len(ders) >= 50:
                 return ders
+    if os.path.isdir(MOZILLA_DIR):
+        ders = [d for f in sorted(Path(MOZILLA_DIR).glob("*.crt")) for d in _read(f)]
+        if len(ders) >= 50:
+            return ders
     if os.name == "nt":
         for p in GIT_FOR_WINDOWS_BUNDLES:
             ders = _read(p)
@@ -214,7 +219,7 @@ def macos_trusts(der: bytes) -> bool:
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "cert.pem")
         Path(path).write_text(ssl.DER_cert_to_PEM_cert(der), encoding="ascii")
-        return _run(["security", "verify-cert", "-c", path, "-p", "basic", "-L", "-q"], timeout=20) is not None
+        return _run(["security", "verify-cert", "-c", path, "-p", "ssl", "-L", "-q"], timeout=20) is not None
 
 
 def linux_store(skip: Path) -> list[bytes]:
@@ -285,20 +290,27 @@ def read_added(files: list[str]) -> list[bytes]:
     return found
 
 
-def collect(bundle: Path, extra_files: list[str]) -> tuple[list[bytes], list[bytes], list[bytes]]:
-    """Return (all certs for the bundle, certs that are not public roots, newly added certs).
+class Collected:
+    """What goes into the bundle, and what must be remembered for next time."""
 
-    Certs added earlier with --add, and CA files tools already use, are merged in
-    so that running fix again never drops a root that was working.
+    def __init__(self, everything: list[bytes], extra: list[bytes], keep: list[bytes], merged: list[str]):
+        self.everything, self.extra, self.keep, self.merged = everything, extra, keep, merged
+
+
+def collect(bundle: Path, extra_files: list[str]) -> Collected:
+    """Gather the bundle: public roots, system store, saved certs, --add files and
+    CA files tools already use. Saved/added/merged certs are kept in added.pem so
+    running fix again never drops a root that was working.
     """
     public = valid_certs(public_roots())
-    added = read_added(extra_files)
-    keep = _read(added_path())
-    for f in configured_ca_files(bundle):
+    merged = configured_ca_files(bundle)
+    keep = _read(added_path()) + read_added(extra_files)
+    for f in merged:
         keep += _read(f)
-    everything = valid_certs(public + system_store(bundle) + keep + added)
+    keep = valid_certs(keep)
+    everything = valid_certs(public + system_store(bundle) + keep)
     known = set(public)
-    return everything, [d for d in everything if d not in known], added
+    return Collected(everything, [d for d in everything if d not in known], keep, merged)
 
 
 # ---------------------------------------------------------------- probing
@@ -400,11 +412,25 @@ def load_state() -> dict:
 def write_file(path: Path, text: str) -> None:
     """Write via a temp file and rename, keeping the file's mode and any symlink."""
     path = path.resolve()
-    tmp = path.with_name(path.name + ".proxycert-tmp")
-    tmp.write_text(text, encoding="utf-8", errors="surrogateescape")
-    if path.exists():
-        shutil.copymode(path, tmp)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".proxycert-tmp")  # 0600
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+            f.write(text)
+        if path.exists():
+            shutil.copymode(path, tmp)
+        else:
+            os.chmod(tmp, 0o644 & ~_umask())
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def _umask() -> int:
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return mask
 
 
 def save_state(state: dict) -> None:
@@ -416,7 +442,8 @@ def git_get(key: str, scope: str = "--global"):
     """A git config value; scope '' reads the effective value (system, global, local)."""
     if not shutil.which("git"):
         return None
-    out = _run(["git", "config"] + ([scope] if scope else []) + ["--get", key], timeout=20)
+    typed = ["--type=path"] if key == GIT_KEY else []  # expands ~/corp.pem
+    out = _run(["git", "config"] + ([scope] if scope else []) + typed + ["--get", key], timeout=20)
     return out.strip() if out else None
 
 
@@ -577,16 +604,18 @@ def insecure_settings() -> list[tuple[str, str]]:
 
 def write_bundle(extra_files: list[str], dry_run: bool = False) -> tuple[Path, list[bytes], list[bytes]]:
     path = bundle_path()
-    everything, extra, added = collect(path, extra_files)
-    if not everything:
+    c = collect(path, extra_files)
+    if not c.everything:
         raise SystemExit("proxycert: found no certificates at all; pass the company root with --add FILE")
+    for f in c.merged:
+        print(f"Keeping the certificates in {f} (a tool was already set to use it).", file=sys.stderr)
     if not dry_run:
         state_dir().mkdir(parents=True, exist_ok=True)
-        if added:  # remember them, so the next fix or env keeps them
-            write_file(added_path(), to_pem(valid_certs(_read(added_path()) + added)))
+        if c.keep:  # remember them, so the next fix or env keeps them
+            write_file(added_path(), to_pem(c.keep))
         header = f"# CA bundle written by proxycert {__version__} ({REPO_URL}). Rebuild: proxycert fix\n"
-        write_file(path, header + to_pem(everything))
-    return path, everything, extra
+        write_file(path, header + to_pem(c.everything))
+    return path, c.everything, c.extra
 
 
 def describe_extra(extra: list[bytes]) -> None:
@@ -710,17 +739,24 @@ def cmd_undo(args) -> int:
     for f in state.get("rc_files", []):
         path = Path(f)
         if path.exists():
-            if not args.dry_run:
-                set_block(path, None)
-                if f in created and path.stat().st_size == 0:
-                    path.unlink()
-            print(f"  {f}: {act}remove proxycert block")
+            try:
+                if not args.dry_run:
+                    set_block(path, None)
+                    if f in created and path.stat().st_size == 0:
+                        path.unlink()
+                print(f"  {f}: {act}remove proxycert block")
+            except SystemExit as e:
+                failed += 1
+                print(f"  {e}")
     fish = state.get("fish_file")
     if fish and Path(fish).exists():
         if not args.dry_run:
             Path(fish).unlink()
         print(f"  {fish}: {act}delete")
-    if "git" in state:
+    if "git" in state and not shutil.which("git"):
+        failed += 1
+        print(f"  git {GIT_KEY}: git is not on PATH, so it could not be restored")
+    elif "git" in state:
         current = git_get(GIT_KEY)
         previous = state["git"].get("previous")
         if current == ours:
@@ -752,7 +788,8 @@ def cmd_doctor(args) -> int:
     path = bundle_path()
     print(f"proxycert {__version__} on {platform.system()} {platform.release()}, Python {platform.python_version()}")
     public = valid_certs(public_roots())
-    everything, extra, _ = collect(path, args.add)
+    c = collect(path, args.add)
+    everything, extra = c.everything, c.extra
     public_pem, bundle_pem = to_pem(public), to_pem(everything)
     print(f"Public roots found: {len(public)}. System store and saved certificates add {len(extra)} more.")
     if not public:
@@ -780,7 +817,11 @@ def cmd_doctor(args) -> int:
               "  export the top certificate of the chain), then run: proxycert fix --add company-root.crt")
     elif inspected:
         print("TLS inspection detected: your network re-signs HTTPS traffic with a company certificate.")
-    elif public and all(r["public"] == "ok" for r in reached):
+    elif not public:
+        problems += 1
+        print("INCONCLUSIVE: no public root list to compare with, so TLS inspection cannot be detected.\n"
+              "  Install Node.js or `pip install certifi` and run doctor again, or just run `proxycert fix`.")
+    elif all(r["public"] == "ok" for r in reached):
         print("No TLS inspection seen on these hosts.")
     if reached and len(reached) < len(results):
         print("Some hosts could not be reached; results for them are unknown.")

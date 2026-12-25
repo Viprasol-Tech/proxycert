@@ -107,10 +107,10 @@ Next step: run `proxycert fix`, then open a new terminal.
 Where the certificates come from:
 
 - **Windows**: the Windows root store (roots trusted for server authentication, minus anything in the Disallowed store).
-- **macOS**: Apple's roots, plus certificates in the System keychain (where IT and MDM install company roots) and your login keychain that macOS itself trusts ("Never Trust" is honoured).
+- **macOS**: Apple's built-in roots, plus certificates in the System keychain (where IT and MDM install company roots) and your login keychain that macOS trusts for SSL (a "Never Trust" setting on those is honoured).
 - **Linux**: the system bundle (`/etc/ssl/certs/ca-certificates.crt` and the other usual places).
 - **WSL**: the Linux bundle **plus the Windows store**, read through `powershell.exe`. This is the usual reason things work in Windows but fail in WSL.
-- **Public roots** from Node.js, certifi or Git for Windows, so sites your system has not cached a root for still work.
+- **Public roots** from Node.js, certifi, Debian/Ubuntu's Mozilla list or Git for Windows, so sites your system has not cached a root for still work.
 - **Certificates you added** with `--add`, and **CA files your tools already use**, so running `fix` again never drops a root that was working.
 
 ## What it changes, exactly

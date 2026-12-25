@@ -231,7 +231,39 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(proxycert.windows_store(), [a])
 
 
+class MoreSourceTests(unittest.TestCase):
+    def test_debian_mozilla_dir_is_a_public_source(self) -> None:
+        roots = some_public_roots(55)
+        with tempfile.TemporaryDirectory() as d:
+            for i, r in enumerate(roots):
+                Path(d, f"root{i}.crt").write_text(proxycert.to_pem([r]), encoding="utf-8")
+            empty = mock.Mock(where=lambda: "/nonexistent")
+            with mock.patch.object(proxycert, "MOZILLA_DIR", d), \
+                    mock.patch.object(proxycert.shutil, "which", return_value=None), \
+                    mock.patch.object(proxycert, "GIT_FOR_WINDOWS_BUNDLES", []), \
+                    mock.patch.dict(sys.modules, {"certifi": empty, "pip._vendor.certifi": empty}):
+                self.assertEqual(sorted(proxycert.public_roots()), sorted(roots))
+
+
 class BlockTests(TempHome):
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_private_rc_file_stays_private(self) -> None:
+        rc = self.home / ".bashrc"
+        rc.write_text("export TOKEN=secret\n", encoding="utf-8")
+        os.chmod(rc, 0o600)
+        proxycert.set_block(rc, "export A=1")
+        self.assertEqual(rc.stat().st_mode & 0o777, 0o600)
+        self.assertEqual([f.name for f in self.home.iterdir()], [".bashrc"])  # no temp file left
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlinks")
+    def test_symlinked_rc_file_keeps_its_link(self) -> None:
+        real = self.home / "dotfiles-bashrc"
+        real.write_text("x=1\n", encoding="utf-8")
+        (self.home / ".bashrc").symlink_to(real)
+        proxycert.set_block(self.home / ".bashrc", "export A=1")
+        self.assertTrue((self.home / ".bashrc").is_symlink())
+        self.assertIn("export A=1", real.read_text(encoding="utf-8"))
+
     def test_block_add_replace_remove_keeps_user_lines(self) -> None:
         rc = self.home / ".bashrc"
         rc.write_text("alias ll='ls -l'\n", encoding="utf-8")
@@ -303,6 +335,14 @@ class InsecureTests(TempHome):
         self.assertIn("pip trusted-host", found)
         if shutil.which("git"):
             self.assertIn("git http.sslVerify=false", found)
+
+    def test_git_ca_path_with_tilde_is_expanded(self) -> None:
+        if not shutil.which("git"):
+            self.skipTest("git not installed")
+        subprocess.run(["git", "config", "--global", proxycert.GIT_KEY, "~/corp.pem"], check=True)
+        got = proxycert.git_get(proxycert.GIT_KEY)
+        self.assertFalse(got.startswith("~"), got)
+        self.assertTrue(got.replace("\\", "/").endswith("/corp.pem"), got)
 
     def test_safe_values_are_not_flagged(self) -> None:
         os.environ["NODE_TLS_REJECT_UNAUTHORIZED"] = "1"
@@ -413,10 +453,27 @@ class FixUndoTests(TempHome):
         old.write_text(proxycert.to_pem([self.public[2]]), encoding="utf-8")
         os.environ["REQUESTS_CA_BUNDLE"] = str(old)
         with mock.patch.object(proxycert, "public_roots", lambda: self.public[:2]), \
-                mock.patch.object(proxycert, "system_store", lambda bundle: []):
+                mock.patch.object(proxycert, "system_store", lambda bundle: []), \
+                mock.patch("sys.stderr"):
             self.run_cli("fix")
+            os.environ["REQUESTS_CA_BUNDLE"] = str(self.home / ".proxycert" / "ca-bundle.pem")  # new terminal
+            old.unlink()
+            self.run_cli("fix")  # second run must still have the merged cert
+            self.run_cli("env", "--shell", "sh")
         written = proxycert.parse_certs((self.home / ".proxycert" / "ca-bundle.pem").read_bytes())
         self.assertIn(self.public[2], written)
+
+    def test_undo_continues_past_a_hand_broken_file(self) -> None:
+        self.run_cli("fix")
+        broken, fine = self.home / ".zshrc", self.home / ".profile"
+        broken.write_text(f"{proxycert.BLOCK_START}\nno end\n", encoding="utf-8")
+        proxycert.set_block(fine, "export A=1")
+        state = proxycert.load_state()
+        state["rc_files"] = [str(broken), str(fine)]
+        proxycert.save_state(state)
+        self.assertEqual(self.run_cli("undo"), 1)
+        self.assertNotIn("proxycert", fine.read_text(encoding="utf-8"))
+        self.assertTrue((self.home / ".proxycert").exists(), "state must be kept for a retry")
 
     def test_git_failure_is_reported(self) -> None:
         if not shutil.which("git"):
@@ -495,6 +552,15 @@ class InspectionEndToEnd(TempHome):
         os.environ["https_proxy"] = os.environ["HTTPS_PROXY"] = "http://127.0.0.1:80a"
         r = proxycert.probe(self.target, "", "", timeout=2)
         self.assertTrue(r["bundle"].startswith("error"))
+
+    def test_doctor_without_public_roots_is_inconclusive(self) -> None:
+        with mock.patch.object(proxycert, "system_store", lambda bundle: [der(self.pki["ca"])]), \
+                mock.patch.object(proxycert, "public_roots", lambda: []), \
+                mock.patch("sys.stdout") as out:
+            code = proxycert.main(["doctor", "--host", self.target, "--timeout", "5"])
+        printed = "".join(c.args[0] for c in out.write.call_args_list)
+        self.assertEqual(code, 1)
+        self.assertIn("INCONCLUSIVE", printed)
 
     def test_doctor_all_unreachable_is_inconclusive(self) -> None:
         with mock.patch.object(proxycert, "system_store", lambda bundle: []), \
