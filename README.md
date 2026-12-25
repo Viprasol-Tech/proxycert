@@ -102,21 +102,22 @@ Next step: run `proxycert fix`, then open a new terminal.
 | `CARGO_HTTP_CAINFO` | Rust cargo |
 | `DENO_CERT` | Deno |
 | `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` | gRPC clients |
-| `git config --global http.sslCAInfo` | git (skipped when Git for Windows already uses the Windows store) |
+| `git config --global http.sslCAInfo` | git (skipped when Git for Windows is set to use the Windows store, `http.sslBackend=schannel`) |
 
 Where the certificates come from:
 
-- **Windows**: the Windows certificate store (roots and intermediates trusted for server authentication).
-- **macOS**: the system roots, the System keychain (where IT and MDM install company roots) and your login keychain.
+- **Windows**: the Windows root store (roots trusted for server authentication, minus anything in the Disallowed store).
+- **macOS**: Apple's roots, plus certificates in the System keychain (where IT and MDM install company roots) and your login keychain that macOS itself trusts ("Never Trust" is honoured).
 - **Linux**: the system bundle (`/etc/ssl/certs/ca-certificates.crt` and the other usual places).
 - **WSL**: the Linux bundle **plus the Windows store**, read through `powershell.exe`. This is the usual reason things work in Windows but fail in WSL.
-- **Public roots** from certifi, Node.js or Git for Windows, so sites your system has not cached a root for still work.
+- **Public roots** from Node.js, certifi or Git for Windows, so sites your system has not cached a root for still work.
+- **Certificates you added** with `--add`, and **CA files your tools already use**, so running `fix` again never drops a root that was working.
 
 ## What it changes, exactly
 
-- Writes `~/.proxycert/ca-bundle.pem` and `~/.proxycert/state.json` (the old values, for undo).
+- Writes `~/.proxycert/ca-bundle.pem`, `~/.proxycert/state.json` (the old values, saved before anything changes, for undo) and `~/.proxycert/added.pem` (certificates you added).
 - Windows: user environment variables (`HKCU\Environment`). No admin rights needed.
-- macOS and Linux: a marked block in `~/.bashrc`, `~/.zshrc`, `~/.profile` (the ones you have), and `~/.config/fish/conf.d/proxycert.fish` if you use fish.
+- macOS and Linux: a marked block in your shell's startup files (`~/.bashrc`, `~/.zshrc` or `$ZDOTDIR/.zshrc`, `~/.profile`, and the others you already have), and `~/.config/fish/conf.d/proxycert.fish` if you use fish. If a marker line was edited by hand, proxycert stops and asks you to fix it rather than guess.
 - git: one key in your global git config.
 
 It never turns verification off. It never touches system files or needs admin
@@ -151,8 +152,8 @@ ENV NODE_EXTRA_CA_CERTS=/usr/local/share/proxycert/ca-bundle.pem \
 ## FAQ
 
 **Is this safe?** It is the opposite of the usual fix. Instead of telling tools
-to accept any certificate, it tells them to accept the same certificates your
-operating system and browser already accept. `doctor` also finds the
+to accept any certificate, it tells them to accept the roots your operating
+system already trusts for websites. `doctor` also finds the
 "accept anything" settings left over from old workarounds.
 
 **My company root changed and things broke again.** Run `proxycert fix` again.

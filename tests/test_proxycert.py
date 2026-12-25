@@ -149,7 +149,8 @@ class TempHome(unittest.TestCase):
         self.home.mkdir()
         self.gitconfig = Path(self.tmp, "gitconfig")
         self.gitconfig.write_text("", encoding="utf-8")
-        env = {"GIT_CONFIG_GLOBAL": str(self.gitconfig), "APPDATA": str(self.home / "AppData"),
+        env = {"GIT_CONFIG_GLOBAL": str(self.gitconfig), "GIT_CONFIG_NOSYSTEM": "1",
+               "APPDATA": str(self.home / "AppData"),
                "SHELL": "/bin/bash", "HOME": str(self.home), "USERPROFILE": str(self.home)}
         for k in list(proxycert.ENV_VARS) + list(proxycert.INSECURE_ENV):
             env[k] = ""
@@ -164,7 +165,7 @@ class TempHome(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
-        for k in list(proxycert.ENV_VARS) + list(proxycert.INSECURE_ENV):
+        for k in list(proxycert.ENV_VARS) + list(proxycert.INSECURE_ENV) + ["ZDOTDIR"]:
             os.environ.pop(k, None)
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
@@ -205,6 +206,31 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(proxycert.env_lines("dotenv", v), "SSL_CERT_FILE=/tmp/it's here/b.pem")
 
 
+class SourceTests(unittest.TestCase):
+    def test_certifi_pointing_at_system_bundle_is_skipped(self) -> None:
+        roots = some_public_roots(60)
+        with tempfile.TemporaryDirectory() as d:
+            system = Path(d, "ca-certificates.crt")
+            system.write_text(proxycert.to_pem(roots), encoding="utf-8")
+            fake = mock.Mock(where=lambda: str(system))
+            with mock.patch.object(proxycert, "LINUX_BUNDLES", [str(system)]), \
+                    mock.patch.object(proxycert.shutil, "which", return_value=None), \
+                    mock.patch.object(proxycert, "GIT_FOR_WINDOWS_BUNDLES", []), \
+                    mock.patch.dict(sys.modules, {"certifi": fake, "pip._vendor.certifi": fake}):
+                self.assertEqual(proxycert.public_roots(), [])
+            with mock.patch.object(proxycert, "LINUX_BUNDLES", []), \
+                    mock.patch.object(proxycert.shutil, "which", return_value=None), \
+                    mock.patch.dict(sys.modules, {"certifi": fake}):
+                self.assertEqual(len(proxycert.public_roots()), 60)
+
+    @unittest.skipUnless(os.name == "nt", "Windows store")
+    def test_windows_store_skips_disallowed(self) -> None:
+        a, b = some_public_roots(2)
+        stores = {"ROOT": [(a, "x509_asn", True), (b, "x509_asn", True)], "Disallowed": [(b, "x509_asn", True)]}
+        with mock.patch.object(proxycert.ssl, "enum_certificates", lambda s: stores.get(s, [])):
+            self.assertEqual(proxycert.windows_store(), [a])
+
+
 class BlockTests(TempHome):
     def test_block_add_replace_remove_keeps_user_lines(self) -> None:
         rc = self.home / ".bashrc"
@@ -219,12 +245,46 @@ class BlockTests(TempHome):
         proxycert.set_block(rc, None)
         self.assertEqual(rc.read_text(encoding="utf-8"), "alias ll='ls -l'\n")
 
-    def test_rc_files_default_by_shell(self) -> None:
-        self.assertEqual(proxycert.rc_files(), [self.home / ".bashrc", self.home / ".profile"])
+    def test_rc_files_always_include_current_shell(self) -> None:
+        bash_login = [self.home / ".profile"] if sys.platform == "darwin" else []
+        self.assertEqual(proxycert.rc_files(), [self.home / ".bashrc"] + bash_login)
         os.environ["SHELL"] = "/bin/zsh"
         self.assertEqual(proxycert.rc_files(), [self.home / ".zshrc"])
         (self.home / ".profile").write_text("", encoding="utf-8")
+        self.assertEqual(proxycert.rc_files(), [self.home / ".profile", self.home / ".zshrc"])
+        zdot = self.home / "zsh"
+        zdot.mkdir()
+        os.environ["ZDOTDIR"] = str(zdot)
+        self.assertIn(zdot / ".zshrc", proxycert.rc_files())
+        os.environ["SHELL"] = "/usr/bin/fish"
         self.assertEqual(proxycert.rc_files(), [self.home / ".profile"])
+
+    def test_unbalanced_markers_are_refused_not_eaten(self) -> None:
+        rc = self.home / ".bashrc"
+        original = f"a=1\n{proxycert.BLOCK_START}\nexport X=1\nuser_line=keep\n"
+        rc.write_text(original, encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            proxycert.set_block(rc, "export A=1")
+        with self.assertRaises(SystemExit):
+            proxycert.set_block(rc, None)
+        self.assertEqual(rc.read_text(encoding="utf-8"), original)
+        rc.write_text(f"x\n{proxycert.BLOCK_END}\n", encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            proxycert.set_block(rc, None)
+
+    def test_marker_text_inside_a_line_is_not_a_marker(self) -> None:
+        rc = self.home / ".bashrc"
+        rc.write_text(f"echo '{proxycert.BLOCK_START}'\n", encoding="utf-8")
+        proxycert.set_block(rc, "export A=1")
+        proxycert.set_block(rc, None)
+        self.assertEqual(rc.read_text(encoding="utf-8"), f"echo '{proxycert.BLOCK_START}'\n")
+
+    def test_non_utf8_bytes_survive(self) -> None:
+        rc = self.home / ".bashrc"
+        rc.write_bytes(b"PS1='\xff\xfe'\n")
+        proxycert.set_block(rc, "export A=1")
+        proxycert.set_block(rc, None)
+        self.assertEqual(rc.read_bytes().replace(b"\r\n", b"\n"), b"PS1='\xff\xfe'\n")
 
 
 class InsecureTests(TempHome):
@@ -305,18 +365,71 @@ class FixUndoTests(TempHome):
         if git:
             self.assertEqual(proxycert.git_get(proxycert.GIT_KEY), "/old/git.pem")
 
-    def test_undo_leaves_values_the_user_changed(self) -> None:
+    @unittest.skipUnless(os.name == "nt", "Windows registry behaviour")
+    def test_undo_leaves_values_the_user_changed_or_removed(self) -> None:
+        self.registry["CURL_CA_BUNDLE"] = ["C:\\old.pem", 1]
         self.run_cli("fix")
         self.registry["PIP_CERT"] = ["D:\\mine.pem", 1]
+        del self.registry["CURL_CA_BUNDLE"]  # user removed it on purpose
         self.run_cli("undo")
+        self.assertEqual(self.registry, {"PIP_CERT": ["D:\\mine.pem", 1]})
+
+    def test_undo_removes_files_fix_created(self) -> None:
+        self.run_cli("fix")
+        self.run_cli("undo")
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), [])
+
+    def test_state_is_saved_before_changes(self) -> None:
+        with mock.patch.object(proxycert, "git_set", side_effect=RuntimeError("git crashed")), \
+                self.assertRaises(RuntimeError):
+            self.run_cli("fix")
+        self.assertTrue((self.home / ".proxycert" / "state.json").exists())
+        self.assertEqual(self.run_cli("undo"), 0)
         if os.name == "nt":
-            self.assertEqual(self.registry, {"PIP_CERT": ["D:\\mine.pem", 1]})
+            self.assertEqual(self.registry, {})
+        else:
+            self.assertNotIn("proxycert", (self.home / ".bashrc").read_text(encoding="utf-8")
+                             if (self.home / ".bashrc").exists() else "")
+
+    def test_corrupt_state_stops_instead_of_guessing(self) -> None:
+        (self.home / ".proxycert").mkdir()
+        (self.home / ".proxycert" / "state.json").write_text("{not json", encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            self.run_cli("undo")
+
+    def test_added_cert_is_kept_on_later_runs(self) -> None:
+        extra = self.home / "company.crt"
+        extra.write_bytes(self.public[2])  # DER file
+        with mock.patch.object(proxycert, "public_roots", lambda: self.public[:2]), \
+                mock.patch.object(proxycert, "system_store", lambda bundle: []):
+            self.run_cli("fix", "--add", str(extra))
+            self.run_cli("fix")
+            self.run_cli("env", "--shell", "sh")
+        written = proxycert.parse_certs((self.home / ".proxycert" / "ca-bundle.pem").read_bytes())
+        self.assertIn(self.public[2], written)
+
+    def test_ca_file_already_in_use_is_merged(self) -> None:
+        old = self.home / "old-bundle.pem"
+        old.write_text(proxycert.to_pem([self.public[2]]), encoding="utf-8")
+        os.environ["REQUESTS_CA_BUNDLE"] = str(old)
+        with mock.patch.object(proxycert, "public_roots", lambda: self.public[:2]), \
+                mock.patch.object(proxycert, "system_store", lambda bundle: []):
+            self.run_cli("fix")
+        written = proxycert.parse_certs((self.home / ".proxycert" / "ca-bundle.pem").read_bytes())
+        self.assertIn(self.public[2], written)
+
+    def test_git_failure_is_reported(self) -> None:
+        if not shutil.which("git"):
+            self.skipTest("git not installed")
+        with mock.patch.object(proxycert, "git_set", return_value=False):
+            self.assertEqual(self.run_cli("fix"), 1)
 
     def test_add_file_without_cert_fails(self) -> None:
-        bad = self.home / "empty.crt"
-        bad.write_text("nothing", encoding="utf-8")
-        with self.assertRaises(SystemExit):
-            self.run_cli("fix", "--add", str(bad))
+        for name, data in (("empty.crt", b"nothing"), ("junk.der", b"\x30\x03abc")):
+            bad = self.home / name
+            bad.write_bytes(data)
+            with self.assertRaises(SystemExit):
+                self.run_cli("fix", "--add", str(bad))
 
     def test_env_prints_every_variable(self) -> None:
         with mock.patch("sys.stdout") as out:
@@ -375,6 +488,22 @@ class InspectionEndToEnd(TempHome):
     def test_unreachable_host_reports_error(self) -> None:
         r = proxycert.probe("127.0.0.1:1", "", "", timeout=2)
         self.assertTrue(r["public"].startswith("error"))
+
+    def test_bad_proxy_url_is_reported_not_raised(self) -> None:
+        os.environ.pop("no_proxy", None)
+        os.environ.pop("NO_PROXY", None)
+        os.environ["https_proxy"] = os.environ["HTTPS_PROXY"] = "http://127.0.0.1:80a"
+        r = proxycert.probe(self.target, "", "", timeout=2)
+        self.assertTrue(r["bundle"].startswith("error"))
+
+    def test_doctor_all_unreachable_is_inconclusive(self) -> None:
+        with mock.patch.object(proxycert, "system_store", lambda bundle: []), \
+                mock.patch("sys.stdout") as out:
+            code = proxycert.main(["doctor", "--host", "127.0.0.1:1", "--timeout", "2"])
+        printed = "".join(c.args[0] for c in out.write.call_args_list)
+        self.assertEqual(code, 1)
+        self.assertIn("INCONCLUSIVE", printed)
+        self.assertNotIn("all good", printed)
 
     def fixed_bundle(self) -> Path:
         """Run `proxycert fix --add ca.pem` and return the bundle it wrote."""

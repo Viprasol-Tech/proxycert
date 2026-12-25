@@ -6,7 +6,7 @@ certificate chain" and "CERTIFICATE_VERIFY_FAILED" behind Zscaler, Netskope and
 similar proxies, for npm, Node, pip, Python, uv, git, curl, cargo, cloud CLIs and
 AI coding CLIs, without turning certificate checks off.
 
-One file, standard library only, Python 3.8+. Run `python proxycert.py --help`.
+One file, standard library only, Python 3.9+. Run `python proxycert.py --help`.
 """
 from __future__ import annotations
 
@@ -48,7 +48,6 @@ DEFAULT_HOSTS = ["github.com", "registry.npmjs.org", "pypi.org", "api.anthropic.
 SERVER_AUTH_OID = "1.3.6.1.5.5.7.3.1"
 BLOCK_START = "# >>> proxycert >>>"
 BLOCK_END = "# <<< proxycert <<<"
-BLOCK_RE = re.compile(r"\n?" + re.escape(BLOCK_START) + r".*?" + re.escape(BLOCK_END) + r"\n?", re.S)
 PEM_RE = re.compile(rb"-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----", re.S)
 GIT_KEY = "http.sslCAInfo"
 LINUX_BUNDLES = [
@@ -99,20 +98,23 @@ def to_pem(ders: list[bytes]) -> str:
     return "".join(ssl.DER_cert_to_PEM_cert(d) for d in ders)
 
 
-def cert_name(der: bytes) -> str:
-    """Best-effort 'CN (O)' of a certificate's subject, or '' if unknown."""
+def _decode(der: bytes) -> dict:
+    """Subject/issuer of a certificate, via the stdlib's test decoder, or {} if unavailable."""
     path = None
     try:
         with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as f:
             f.write(ssl.DER_cert_to_PEM_cert(der))
             path = f.name
-        info = ssl._ssl._test_decode_cert(path)  # private but stable since Python 2.7
-        return _name(info.get("subject", ()))
+        return ssl._ssl._test_decode_cert(path)  # private but stable since Python 2.7
     except Exception:  # noqa: BLE001 - a name is only a nicety
-        return ""
+        return {}
     finally:
         if path:
             os.unlink(path)
+
+
+def cert_name(der: bytes) -> str:
+    return _name(_decode(der).get("subject", ()))
 
 
 def _name(rdns) -> str:
@@ -131,55 +133,88 @@ def _read(path) -> list[bytes]:
 def _run(cmd: list[str], timeout: int = 60):
     """Run a command, return stdout text or None if it is missing or fails."""
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                           errors="surrogateescape", timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout if r.returncode == 0 else None
 
 
+def _is_system_bundle(path: str) -> bool:
+    """True for distro bundles, which may already contain a company root."""
+    try:
+        real = Path(path).resolve()
+        return any(os.path.exists(b) and Path(b).resolve() == real for b in LINUX_BUNDLES)
+    except OSError:
+        return True
+
+
 def public_roots() -> list[bytes]:
-    """The public (Mozilla) roots that tools ship with, from whatever is installed."""
-    ders: list[bytes] = []
-    for mod in ("certifi", "pip._vendor.certifi"):
-        try:
-            ders += _read(__import__(mod, fromlist=["where"]).where())
-        except Exception:  # noqa: BLE001 - optional source
-            pass
+    """The public (Mozilla) roots tools ship with, from the first clean source found.
+
+    Node's built-in list comes first because nobody can append to it. certifi is
+    skipped when a distro points it at the system bundle, and Git for Windows'
+    bundle is last because people sometimes append a company root to it.
+    """
     node = shutil.which("node")
     if node:
         out = _run([node, "-p", "require('tls').rootCertificates.join('\\n')"])
-        ders += parse_certs(out.encode()) if out else []
+        ders = parse_certs(out.encode()) if out else []
+        if len(ders) >= 50:
+            return ders
+    for mod in ("certifi", "pip._vendor.certifi"):
+        try:
+            where = __import__(mod, fromlist=["where"]).where()
+        except Exception:  # noqa: BLE001 - optional source
+            continue
+        if not _is_system_bundle(where):
+            ders = _read(where)
+            if len(ders) >= 50:
+                return ders
     if os.name == "nt":
         for p in GIT_FOR_WINDOWS_BUNDLES:
-            ders += _read(p)
-    return ders
+            ders = _read(p)
+            if len(ders) >= 50:
+                return ders
+    return []
 
 
 def windows_store() -> list[bytes]:
-    ders = []
-    for store in ("ROOT", "CA"):
+    """Roots trusted for server authentication, minus the Disallowed store."""
+    def entries(store: str):
         try:
-            entries = ssl.enum_certificates(store)
+            return ssl.enum_certificates(store)
         except (AttributeError, OSError):
+            return []
+    blocked = {der for der, _, _ in entries("Disallowed")}
+    return [der for der, encoding, trust in entries("ROOT")
+            if encoding == "x509_asn" and der not in blocked
+            and (trust is True or SERVER_AUTH_OID in trust)]
+
+
+def macos_store() -> list[bytes]:
+    """Apple's roots, plus System/login keychain certs that macOS itself trusts."""
+    out = _run(["security", "find-certificate", "-a", "-p",
+                "/System/Library/Keychains/SystemRootCertificates.keychain"])
+    ders = parse_certs(out.encode()) if out else []
+    for kc in ("/Library/Keychains/System.keychain",  # where IT/MDM installs company roots
+               str(home() / "Library/Keychains/login.keychain-db")):
+        if not os.path.exists(kc):
             continue
-        for der, encoding, trust in entries:
-            if encoding == "x509_asn" and (trust is True or SERVER_AUTH_OID in trust):
+        out = _run(["security", "find-certificate", "-a", "-p", kc])
+        for der in parse_certs(out.encode()) if out else []:
+            if macos_trusts(der):
                 ders.append(der)
     return ders
 
 
-def macos_store() -> list[bytes]:
-    keychains = [
-        "/System/Library/Keychains/SystemRootCertificates.keychain",
-        "/Library/Keychains/System.keychain",  # where IT/MDM installs company roots
-        str(Path.home() / "Library/Keychains/login.keychain-db"),
-    ]
-    ders = []
-    for kc in keychains:
-        if os.path.exists(kc):
-            out = _run(["security", "find-certificate", "-a", "-p", kc])
-            ders += parse_certs(out.encode()) if out else []
-    return ders
+def macos_trusts(der: bytes) -> bool:
+    """Ask macOS whether a certificate chains to a trusted anchor (honours 'Never Trust')."""
+    # ponytail: one `security` call per keychain cert; fine for the few dozen people have.
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "cert.pem")
+        Path(path).write_text(ssl.DER_cert_to_PEM_cert(der), encoding="ascii")
+        return _run(["security", "verify-cert", "-c", path, "-p", "basic", "-L", "-q"], timeout=20) is not None
 
 
 def linux_store(skip: Path) -> list[bytes]:
@@ -193,13 +228,21 @@ def is_wsl() -> bool:
     return platform.system() == "Linux" and "microsoft" in platform.release().lower()
 
 
+WSL_SCRIPT = r"""
+$blocked = @{}
+Get-ChildItem Cert:\CurrentUser\Disallowed,Cert:\LocalMachine\Disallowed -ErrorAction SilentlyContinue |
+  ForEach-Object { $blocked[$_.Thumbprint] = 1 }
+Get-ChildItem Cert:\CurrentUser\Root,Cert:\LocalMachine\Root |
+  Where-Object { -not $blocked[$_.Thumbprint] -and ($_.EnhancedKeyUsageList.Count -eq 0 -or
+                 $_.EnhancedKeyUsageList.ObjectId -contains '1.3.6.1.5.5.7.3.1') } |
+  ForEach-Object { [Convert]::ToBase64String($_.RawData) }
+"""
+
+
 def wsl_windows_store() -> list[bytes]:
     """From inside WSL, read the Windows store, where IT installs the company root."""
     ps = shutil.which("powershell.exe") or "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
-    script = (r"Get-ChildItem Cert:\CurrentUser\Root,Cert:\LocalMachine\Root,"
-              r"Cert:\CurrentUser\CA,Cert:\LocalMachine\CA | "
-              r"ForEach-Object { [Convert]::ToBase64String($_.RawData) }")
-    out = _run([ps, "-NoProfile", "-NonInteractive", "-Command", script], timeout=120)
+    out = _run([ps, "-NoProfile", "-NonInteractive", "-Command", WSL_SCRIPT], timeout=120)
     ders = []
     for line in (out or "").split():
         try:
@@ -218,18 +261,44 @@ def system_store(bundle: Path) -> list[bytes]:
     return linux_store(bundle) + (wsl_windows_store() if is_wsl() else [])
 
 
-def collect(bundle: Path, extra_files: list[str]) -> tuple[list[bytes], list[bytes]]:
-    """Return (all certs for the bundle, certs that are not public roots)."""
+def added_path() -> Path:
+    return state_dir() / "added.pem"
+
+
+def configured_ca_files(bundle: Path) -> list[str]:
+    """CA files tools are already pointed at (other than ours), so fix keeps them working."""
+    paths = [os.environ.get(k) for k in ENV_VARS] + [git_get(GIT_KEY)]
+    out = []
+    for p in paths:
+        if p and os.path.isfile(p) and Path(p).resolve() != bundle.resolve() and p not in out:
+            out.append(p)
+    return out
+
+
+def read_added(files: list[str]) -> list[bytes]:
+    found: list[bytes] = []
+    for f in files:
+        certs = valid_certs(_read(f))
+        if not certs:
+            raise SystemExit(f"proxycert: no usable certificate in {f} (expected PEM or DER)")
+        found += certs
+    return found
+
+
+def collect(bundle: Path, extra_files: list[str]) -> tuple[list[bytes], list[bytes], list[bytes]]:
+    """Return (all certs for the bundle, certs that are not public roots, newly added certs).
+
+    Certs added earlier with --add, and CA files tools already use, are merged in
+    so that running fix again never drops a root that was working.
+    """
     public = valid_certs(public_roots())
-    extra: list[bytes] = []
-    for f in extra_files:
-        found = _read(f)
-        if not found:
-            raise SystemExit(f"proxycert: no certificate found in {f}")
-        extra += found
-    everything = valid_certs(public + system_store(bundle) + extra)
+    added = read_added(extra_files)
+    keep = _read(added_path())
+    for f in configured_ca_files(bundle):
+        keep += _read(f)
+    everything = valid_certs(public + system_store(bundle) + keep + added)
     known = set(public)
-    return everything, [d for d in everything if d not in known]
+    return everything, [d for d in everything if d not in known], added
 
 
 # ---------------------------------------------------------------- probing
@@ -277,7 +346,7 @@ def _verify(host: str, cadata: str, timeout: float) -> str:
         return "ok"
     except ssl.SSLCertVerificationError:
         return "untrusted"
-    except (OSError, ssl.SSLError, http.client.HTTPException) as e:
+    except (OSError, ssl.SSLError, http.client.HTTPException, ValueError) as e:
         return f"error: {e}"
 
 
@@ -291,7 +360,7 @@ def probe(host: str, public_pem: str, bundle_pem: str, timeout: float = 8.0) -> 
         conn = _connect(host, ctx, timeout)
         leaf = conn.sock.getpeercert(binary_form=True)
         conn.close()
-    except (OSError, ssl.SSLError, http.client.HTTPException) as e:
+    except (OSError, ssl.SSLError, http.client.HTTPException, ValueError) as e:
         result["public"] = result["bundle"] = f"error: {e}"
         return result
     result["issuer"] = issuer_name(leaf)
@@ -301,17 +370,7 @@ def probe(host: str, public_pem: str, bundle_pem: str, timeout: float = 8.0) -> 
 
 
 def issuer_name(der: bytes) -> str:
-    path = None
-    try:
-        with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as f:
-            f.write(ssl.DER_cert_to_PEM_cert(der))
-            path = f.name
-        return _name(ssl._ssl._test_decode_cert(path).get("issuer", ()))
-    except Exception:  # noqa: BLE001 - a name is only a nicety
-        return ""
-    finally:
-        if path:
-            os.unlink(path)
+    return _name(_decode(der).get("issuer", ()))
 
 
 # ---------------------------------------------------------------- settings
@@ -329,27 +388,45 @@ def bundle_path() -> Path:
 
 
 def load_state() -> dict:
-    try:
-        return json.loads((state_dir() / "state.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    path = state_dir() / "state.json"
+    if not path.exists():
         return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"proxycert: cannot read {path} ({e}). Fix or delete it, then run again.")
+
+
+def write_file(path: Path, text: str) -> None:
+    """Write via a temp file and rename, keeping the file's mode and any symlink."""
+    path = path.resolve()
+    tmp = path.with_name(path.name + ".proxycert-tmp")
+    tmp.write_text(text, encoding="utf-8", errors="surrogateescape")
+    if path.exists():
+        shutil.copymode(path, tmp)
+    os.replace(tmp, path)
 
 
 def save_state(state: dict) -> None:
     state_dir().mkdir(parents=True, exist_ok=True)
-    (state_dir() / "state.json").write_text(json.dumps(state, indent=2), encoding="utf-8")
+    write_file(state_dir() / "state.json", json.dumps(state, indent=2))
 
 
-def git_get(key: str):
+def git_get(key: str, scope: str = "--global"):
+    """A git config value; scope '' reads the effective value (system, global, local)."""
     if not shutil.which("git"):
         return None
-    out = _run(["git", "config", "--global", "--get", key], timeout=20)
+    out = _run(["git", "config"] + ([scope] if scope else []) + ["--get", key], timeout=20)
     return out.strip() if out else None
 
 
-def git_set(key: str, value) -> None:
+def git_set(key: str, value) -> bool:
     args = ["--unset", key] if value is None else [key, value]
-    subprocess.run(["git", "config", "--global"] + args, capture_output=True, timeout=20)
+    try:
+        r = subprocess.run(["git", "config", "--global"] + args, capture_output=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 or (value is None and r.returncode == 5)  # 5: key was not set
 
 
 # Windows: user environment variables live in HKCU\Environment.
@@ -387,12 +464,25 @@ def win_broadcast() -> None:
 
 
 def rc_files() -> list[Path]:
+    """Shell startup files to update: the ones that exist, plus the current shell's."""
     h = home()
-    found = [h / n for n in (".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile") if (h / n).exists()]
-    if found:
-        return found
+    zdot = Path(os.environ.get("ZDOTDIR") or h)
+    candidates = [h / ".bashrc", zdot / ".zshrc", h / ".profile", h / ".bash_profile", zdot / ".zprofile"]
+    files = [f for f in candidates if f.exists()]
     shell = os.path.basename(os.environ.get("SHELL", ""))
-    return [h / ".zshrc"] if shell == "zsh" else [h / ".bashrc", h / ".profile"]
+    if shell == "zsh":
+        files.append(zdot / ".zshrc")
+    elif shell == "bash":
+        files.append(h / ".bashrc")
+        if platform.system() == "Darwin":  # Terminal.app starts login shells
+            files.append(h / ".bash_profile" if (h / ".bash_profile").exists() else h / ".profile")
+    else:
+        files.append(h / ".profile")
+    out: list[Path] = []
+    for f in files:
+        if f not in out:
+            out.append(f)
+    return out
 
 
 def fish_file():
@@ -401,14 +491,34 @@ def fish_file():
 
 
 def set_block(path: Path, body) -> None:
-    """Replace (or with body None, remove) the proxycert block in a shell file."""
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
-    new = BLOCK_RE.sub("\n", text).rstrip("\n")
+    """Replace (or with body None, remove) the proxycert block in a shell file.
+
+    Markers must be whole lines in START/END pairs; anything else is refused so
+    a hand-edited file can never lose lines.
+    """
+    text = path.read_text(encoding="utf-8", errors="surrogateescape") if path.exists() else ""
+    lines = text.splitlines(keepends=True)
+    kept, inside = [], False
+    for line in lines:
+        mark = line.strip()
+        if mark == BLOCK_START:
+            if inside:
+                raise SystemExit(f"proxycert: {path} has two '{BLOCK_START}' lines in a row; fix it by hand")
+            inside = True
+        elif mark == BLOCK_END:
+            if not inside:
+                raise SystemExit(f"proxycert: {path} has '{BLOCK_END}' without a start line; fix it by hand")
+            inside = False
+        elif not inside:
+            kept.append(line)
+    if inside:
+        raise SystemExit(f"proxycert: {path} has '{BLOCK_START}' without an end line; fix it by hand")
+    new = "".join(kept).rstrip("\n")
     if body is not None:
         new = (new + "\n\n" if new else "") + f"{BLOCK_START}\n{body}\n{BLOCK_END}"
     new = new + "\n" if new else ""
     if new != text:
-        path.write_text(new, encoding="utf-8")
+        write_file(path, new)
 
 
 def env_lines(shell: str, values: dict) -> str:
@@ -465,14 +575,17 @@ def insecure_settings() -> list[tuple[str, str]]:
 
 # ---------------------------------------------------------------- commands
 
-def write_bundle(extra_files: list[str]) -> tuple[Path, list[bytes], list[bytes]]:
+def write_bundle(extra_files: list[str], dry_run: bool = False) -> tuple[Path, list[bytes], list[bytes]]:
     path = bundle_path()
-    everything, extra = collect(path, extra_files)
+    everything, extra, added = collect(path, extra_files)
     if not everything:
         raise SystemExit("proxycert: found no certificates at all; pass the company root with --add FILE")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    header = f"# CA bundle written by proxycert {__version__} ({REPO_URL}). Rebuild: proxycert fix\n"
-    path.write_text(header + to_pem(everything), encoding="utf-8")
+    if not dry_run:
+        state_dir().mkdir(parents=True, exist_ok=True)
+        if added:  # remember them, so the next fix or env keeps them
+            write_file(added_path(), to_pem(valid_certs(_read(added_path()) + added)))
+        header = f"# CA bundle written by proxycert {__version__} ({REPO_URL}). Rebuild: proxycert fix\n"
+        write_file(path, header + to_pem(everything))
     return path, everything, extra
 
 
@@ -486,69 +599,84 @@ def describe_extra(extra: list[bytes]) -> None:
         print(f"    ... and {len(names) - 15} more")
 
 
-def cmd_fix(args) -> int:
-    path, everything, extra = (bundle_path(), [], [])
-    if args.dry_run:
-        everything, extra = collect(path, args.add)
+def git_plan() -> tuple[bool, str]:
+    """(configure git?, reason if not)."""
+    if not shutil.which("git"):
+        return False, "git not found, skipped"
+    if (git_get("http.sslBackend", scope="") or "").lower() == "schannel":
+        return False, "uses the Windows certificate store already (http.sslBackend=schannel), left as is"
+    return True, ""
+
+
+def record_originals(state: dict, path: str, files: list[Path], fish, use_git: bool) -> None:
+    """Note every value fix is about to replace, before anything is changed."""
+    state.update({"version": 1, "bundle": path})
+    if os.name == "nt":
+        saved = state.setdefault("windows_env", {})
+        for k in ENV_VARS:
+            if k not in saved:
+                current = win_env_get(k)
+                saved[k] = None if current and current[0] == path else current
     else:
-        path, everything, extra = write_bundle(args.add)
+        created = state.setdefault("created_files", [])
+        for f in files + ([fish] if fish else []):
+            if not f.exists() and str(f) not in created:
+                created.append(str(f))
+        state["rc_files"] = sorted(set(state.get("rc_files", [])) | {str(f) for f in files})
+        if fish:
+            state["fish_file"] = str(fish)
+    if use_git and "git" not in state:
+        current = git_get(GIT_KEY)
+        state["git"] = {"previous": None if current == path else current}
+
+
+def cmd_fix(args) -> int:
+    path, everything, extra = write_bundle(args.add, args.dry_run)
+    will = "would be " if args.dry_run else ""
     print(f"Bundle: {path} ({len(everything)} certificates)")
     describe_extra(extra)
     if not extra:
         print("  Note: no company certificate found. If tools still fail, export your company's root\n"
               "  certificate from the browser and run: proxycert fix --add company-root.crt")
     values = {k: str(path) for k in ENV_VARS}
+    files = [] if os.name == "nt" else rc_files()
+    fish = None if os.name == "nt" else fish_file()
+    use_git, why_not = git_plan()
     state = load_state()
-    state.update({"version": 1, "bundle": str(path)})
+    record_originals(state, str(path), files, fish, use_git)
+    if not args.dry_run:
+        save_state(state)  # first, so undo works even if a later step fails
     print("\nEnvironment variables:")
     for k, who in ENV_VARS.items():
         print(f"  {k:<34} {who}")
     if os.name == "nt":
-        saved = state.setdefault("windows_env", {})
-        for k, v in values.items():
-            current = win_env_get(k)
-            if k not in saved and not (current and current[0] == v):
-                saved[k] = current
-            if not args.dry_run:
-                win_env_set(k, [v, 1])  # 1 = REG_SZ
         if not args.dry_run:
+            for k, v in values.items():
+                win_env_set(k, [v, 1])  # 1 = REG_SZ
             win_broadcast()
-        print(f"  -> {'would be ' if args.dry_run else ''}saved as user environment variables (HKCU\\Environment)")
+        print(f"  -> {will}saved as user environment variables (HKCU\\Environment)")
     else:
         body = f"# Added by proxycert ({REPO_URL}). Remove with: proxycert undo\n" + env_lines("sh", values)
-        files = rc_files()
-        fish = fish_file()
         if not args.dry_run:
             for f in files:
                 set_block(f, body)
             if fish:
                 fish.parent.mkdir(parents=True, exist_ok=True)
-                fish.write_text(env_lines("fish", values) + "\n", encoding="utf-8")
-        state["rc_files"] = sorted(set(state.get("rc_files", [])) | {str(f) for f in files})
-        state["fish_file"] = str(fish) if fish else state.get("fish_file")
-        print(f"  -> {'would be ' if args.dry_run else ''}added to "
-              + ", ".join(str(f) for f in files + ([fish] if fish else [])))
-    fix_git(state, str(path), args.dry_run)
-    if not args.dry_run:
-        save_state(state)
+                write_file(fish, env_lines("fish", values) + "\n")
+        print(f"  -> {will}added to " + ", ".join(str(f) for f in files + ([fish] if fish else [])))
+    status = 0
+    if not use_git:
+        print(f"\ngit: {why_not}")
+    elif args.dry_run or git_set(GIT_KEY, str(path)):
+        print(f"\ngit: {'would run ' if args.dry_run else ''}git config --global {GIT_KEY} {path}")
+    else:
+        status = 1
+        print(f"\ngit: FAILED to run git config --global {GIT_KEY} {path} (is the config locked or the key"
+              " set more than once?)")
     report_insecure()
     print("\nDone (dry run, nothing changed)." if args.dry_run else
           "\nDone. Open a NEW terminal (and restart your editor), then run: proxycert doctor")
-    return 0
-
-
-def fix_git(state: dict, path: str, dry_run: bool) -> None:
-    if not shutil.which("git"):
-        return
-    if os.name == "nt" and (git_get("http.sslBackend") or "").lower() == "schannel":
-        print("\ngit: uses the Windows certificate store already (http.sslBackend=schannel), left as is")
-        return
-    current = git_get(GIT_KEY)
-    if "git" not in state and current != path:
-        state["git"] = {"previous": current}
-    if not dry_run:
-        git_set(GIT_KEY, path)
-    print(f"\ngit: {'would run ' if dry_run else ''}git config --global {GIT_KEY} {path}")
+    return status
 
 
 def report_insecure() -> int:
@@ -567,31 +695,46 @@ def cmd_undo(args) -> int:
         return 0
     ours = state.get("bundle", str(bundle_path()))
     act = "would " if args.dry_run else ""
+    failed = 0
     for k, previous in state.get("windows_env", {}).items():
         current = win_env_get(k)
-        if current and current[0] != ours:
-            print(f"  {k}: changed since proxycert set it, left as is")
+        if not current or current[0] != ours:
+            print(f"  {k}: changed or removed since proxycert set it, left as is")
             continue
         if not args.dry_run:
             win_env_set(k, previous)
         print(f"  {k}: {act}" + ("restore previous value" if previous else "remove"))
     if os.name == "nt" and state.get("windows_env") and not args.dry_run:
         win_broadcast()
+    created = set(state.get("created_files", []))
     for f in state.get("rc_files", []):
-        if Path(f).exists():
+        path = Path(f)
+        if path.exists():
             if not args.dry_run:
-                set_block(Path(f), None)
+                set_block(path, None)
+                if f in created and path.stat().st_size == 0:
+                    path.unlink()
             print(f"  {f}: {act}remove proxycert block")
     fish = state.get("fish_file")
     if fish and Path(fish).exists():
         if not args.dry_run:
             Path(fish).unlink()
         print(f"  {fish}: {act}delete")
-    if "git" in state and git_get(GIT_KEY) == ours:
+    if "git" in state:
+        current = git_get(GIT_KEY)
         previous = state["git"].get("previous")
-        if not args.dry_run:
-            git_set(GIT_KEY, previous)
-        print(f"  git {GIT_KEY}: {act}" + ("restore previous value" if previous else "unset"))
+        if current == ours:
+            if args.dry_run or git_set(GIT_KEY, previous):
+                print(f"  git {GIT_KEY}: {act}" + ("restore previous value" if previous else "unset"))
+            else:
+                failed += 1
+                print(f"  git {GIT_KEY}: FAILED to restore; run: git config --global "
+                      + (f"{GIT_KEY} {previous}" if previous else f"--unset {GIT_KEY}"))
+        elif current:
+            print(f"  git {GIT_KEY}: changed since proxycert set it, left as is")
+    if failed:
+        print(f"Kept {state_dir()} because something could not be restored. Fix it, then run undo again.")
+        return 1
     if not args.dry_run:
         shutil.rmtree(state_dir(), ignore_errors=True)
     print(f"  {state_dir()}: {act}delete")
@@ -609,43 +752,50 @@ def cmd_doctor(args) -> int:
     path = bundle_path()
     print(f"proxycert {__version__} on {platform.system()} {platform.release()}, Python {platform.python_version()}")
     public = valid_certs(public_roots())
-    everything, extra = collect(path, args.add)
+    everything, extra, _ = collect(path, args.add)
     public_pem, bundle_pem = to_pem(public), to_pem(everything)
-    print(f"Public roots found: {len(public)}. System store adds {len(extra)} more.")
+    print(f"Public roots found: {len(public)}. System store and saved certificates add {len(extra)} more.")
+    if not public:
+        print("  (No separate public root list found, so inspection cannot be told apart. Installing Node.js helps.)")
     if extra:
         describe_extra(extra)
     print("\nNetwork (who signs the certificate each site sends you):")
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda h: probe(h, public_pem, bundle_pem, args.timeout), args.host))
-    inspected = unfixable = 0
     for r in results:
         print(f"  {r['host']:<22} public roots: {r['public']:<10} with system store: {r['bundle']:<10} "
               f"issuer: {r['issuer'] or '?'}")
-        inspected += r["public"] == "untrusted"
-        unfixable += r["bundle"] == "untrusted"
+    reached = [r for r in results if r["issuer"] or not r["bundle"].startswith("error")]
+    inspected = any(r["public"] == "untrusted" for r in reached)
     problems = 0
     print()
-    if unfixable:
+    if not reached:
+        problems += 1
+        print("INCONCLUSIVE: could not reach any test host. Are you offline, or does your proxy need\n"
+              "  HTTPS_PROXY set (with user:password if it asks for a login)? Try --host with a site you can open.")
+    elif any(r["bundle"] == "untrusted" for r in reached):
         problems += 1
         print("PROBLEM: some sites are signed by a certificate your system does not know either.\n"
               "  Export your company's root certificate (ask IT, or open the site in a browser and\n"
               "  export the top certificate of the chain), then run: proxycert fix --add company-root.crt")
     elif inspected:
         print("TLS inspection detected: your network re-signs HTTPS traffic with a company certificate.")
-    elif all(r["public"] == "ok" for r in results):
+    elif public and all(r["public"] == "ok" for r in reached):
         print("No TLS inspection seen on these hosts.")
+    if reached and len(reached) < len(results):
+        print("Some hosts could not be reached; results for them are unknown.")
     print("\nSettings that tools read (in this terminal):")
     missing = []
     for k in ENV_VARS:
         v = os.environ.get(k)
-        status = "not set" if not v else (v if os.path.isfile(v) else f"{v}  <- FILE MISSING")
-        if v and not os.path.isfile(v):
-            problems += 1
         if not v:
             missing.append(k)
-        print(f"  {k:<34} {status}")
+        elif not os.path.isfile(v):
+            problems += 1
+        print(f"  {k:<34} " + ("not set" if not v else v if os.path.isfile(v) else f"{v}  <- FILE MISSING"))
     git_ca = git_get(GIT_KEY)
     if git_ca:
+        problems += not os.path.isfile(git_ca)
         print(f"  git {GIT_KEY:<30} {git_ca}" + ("" if os.path.isfile(git_ca) else "  <- FILE MISSING"))
     problems += report_insecure()
     if inspected and missing:
@@ -675,6 +825,8 @@ def main(argv=None) -> int:
     for s in (d, f, e):
         s.add_argument("--add", action="append", default=[], metavar="FILE",
                        help="also trust the certificate(s) in this PEM/DER file (repeatable)")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")  # certificate names can hold any character
     args = p.parse_args(argv)
     if args.command is None:
         args = p.parse_args(["doctor"] + list(argv if argv is not None else sys.argv[1:]))
