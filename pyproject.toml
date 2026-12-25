@@ -9,7 +9,7 @@ description = "Fix 'unable to get local issuer certificate' behind Zscaler and o
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Viprasol Tech" }]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 keywords = ["ssl", "tls", "certificate", "zscaler", "corporate-proxy", "ca-bundle", "npm", "pip", "git", "self-signed-certificate"]
 classifiers = [
   "Environment :: Console",

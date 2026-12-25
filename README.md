@@ -3,7 +3,7 @@
 **Fix `unable to get local issuer certificate` behind Zscaler and other company proxies, for every developer tool, in one command, without turning certificate checks off.**
 
 [![CI](https://github.com/Viprasol-Tech/proxycert/actions/workflows/ci.yml/badge.svg)](https://github.com/Viprasol-Tech/proxycert/actions/workflows/ci.yml)
-![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![No dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
 [![MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -29,7 +29,7 @@ your tools at it. One command to fix, one command to undo.
 
 ## Quick start
 
-You need Python 3.9 or newer. Nothing else is installed.
+You need Python 3.10 or newer. Nothing else is installed.
 
 **Windows (PowerShell).** PowerShell trusts your company root, so the download works behind the proxy:
 

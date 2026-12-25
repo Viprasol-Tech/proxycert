@@ -6,7 +6,7 @@ certificate chain" and "CERTIFICATE_VERIFY_FAILED" behind Zscaler, Netskope and
 similar proxies, for npm, Node, pip, Python, uv, git, curl, cargo, cloud CLIs and
 AI coding CLIs, without turning certificate checks off.
 
-One file, standard library only, Python 3.9+. Run `python proxycert.py --help`.
+One file, standard library only, Python 3.10+. Run `python proxycert.py --help`.
 """
 from __future__ import annotations
 

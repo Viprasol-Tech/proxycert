@@ -216,10 +216,12 @@ class SourceTests(unittest.TestCase):
             with mock.patch.object(proxycert, "LINUX_BUNDLES", [str(system)]), \
                     mock.patch.object(proxycert.shutil, "which", return_value=None), \
                     mock.patch.object(proxycert, "GIT_FOR_WINDOWS_BUNDLES", []), \
+                    mock.patch.object(proxycert, "MOZILLA_DIR", str(Path(d, "no-such-dir"))), \
                     mock.patch.dict(sys.modules, {"certifi": fake, "pip._vendor.certifi": fake}):
                 self.assertEqual(proxycert.public_roots(), [])
             with mock.patch.object(proxycert, "LINUX_BUNDLES", []), \
                     mock.patch.object(proxycert.shutil, "which", return_value=None), \
+                    mock.patch.object(proxycert, "MOZILLA_DIR", str(Path(d, "no-such-dir"))), \
                     mock.patch.dict(sys.modules, {"certifi": fake}):
                 self.assertEqual(len(proxycert.public_roots()), 60)
 
@@ -465,7 +467,7 @@ class FixUndoTests(TempHome):
 
     def test_undo_continues_past_a_hand_broken_file(self) -> None:
         self.run_cli("fix")
-        broken, fine = self.home / ".zshrc", self.home / ".profile"
+        broken, fine = self.home / ".zshrc", self.home / "my-shell-rc"  # a file fix did not create
         broken.write_text(f"{proxycert.BLOCK_START}\nno end\n", encoding="utf-8")
         proxycert.set_block(fine, "export A=1")
         state = proxycert.load_state()
